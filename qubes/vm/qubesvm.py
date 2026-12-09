@@ -1604,6 +1604,7 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
                     # before the wait, or vm-stats can see the qube without
                     # them; self.xid is only valid once STARTED is handled
                     self.create_xs_entries(self.libvirt_domain.ID())
+                self.app.host.add_stats(domid=self.xid)
 
                 # the above allocates xid, lets announce that
                 self.log.info(
@@ -1838,6 +1839,7 @@ class QubesVM(qubes.vm.mix.net.NetVMMixin, qubes.vm.LocalVM):
         and synchronization with start() and then emits Qubes events.
         """
 
+        self.app.host.remove_stats(domid=self.xid)
         self._id = -1
         self._stubdom_xid = -1
         self._stubdom_uuid = ""

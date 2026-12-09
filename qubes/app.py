@@ -383,7 +383,23 @@ class QubesHost:
         self._fetch()
         return "hvm_directio" in self._physinfo["virt_caps"]
 
-    def get_vm_stats(self):
+    def add_stats(self, domid: int) -> None:
+        """
+        Add domain to statistics cache. Won't invalidate the whole cache, so
+        the next call with an expired cache will be made to all domains.
+        """
+        if domid in self.stats_cache_data:
+            return
+        self.app.host.get_vm_stats(only_domid=domid)
+
+    def remove_stats(self, domid: int) -> None:
+        """
+        Delete domain from statistics cache. Won't invalidate the whole cache,
+        so the next call with an expired cache will be made to all domains.
+        """
+        self.stats_cache_data.pop(domid, None)
+
+    def get_vm_stats(self, only_domid=None):
         """Measure cpu usage for all domains at once.
 
         If previous measurements exists, CPU usage will be given in percents of
@@ -483,12 +499,18 @@ class QubesHost:
            This function may return info about implementation-specific VMs,
            like stubdomains for HVM, aggregated to the connected domain.
 
+        :param only_domid: Get measurements only VM with this ID, but don't \
+                invalidate the cache. Use sparingly. As there is \
+                a cache, by default, information regarding all domains are \
+                collected. When specified, will add this domain to cache cache \
+                but won't invalidate the whole cache.
+
         :raises NotImplementedError: when not under Xen
         """
         # pylint: disable=too-many-statements
 
         current_time = time.monotonic()
-        if self.stats_cache_time:
+        if not only_domid and self.stats_cache_time:
             time_diff = current_time - self.stats_cache_time
             if time_diff < self.app.stats_interval:
                 return self.stats_cache_time, self.stats_cache_data
@@ -496,11 +518,17 @@ class QubesHost:
         previous = self.stats_cache_data
         current = {}
         if self.app.vmm.is_xen:
-            info = self.app.vmm.xc.domain_getinfo(0, 1024)
+            if only_domid:
+                info = self.app.vmm.xc.domain_getinfo(only_domid, 1)
+            else:
+                info = self.app.vmm.xc.domain_getinfo(0, 1024)
         else:
-            running = self.app.vmm.libvirt_conn.listAllDomains(
-                libvirt.VIR_CONNECT_GET_ALL_DOMAINS_STATS_ACTIVE
-            )
+            if only_domid:
+                running = self.app.vmm.libvirt_conn.lookupByID(only_domid)
+            else:
+                running = self.app.vmm.libvirt_conn.listAllDomains(
+                    libvirt.VIR_CONNECT_GET_ALL_DOMAINS_STATS_ACTIVE
+                )
             info = []
             for dom in running:
                 dom_info = dom.info()
@@ -695,8 +723,11 @@ class QubesHost:
                 else:
                     current[domid]["cpu_usage_internal"] = 0
 
-        self.stats_cache_time = current_time
-        self.stats_cache_data = current
+        if only_domid:
+            self.stats_cache_data[only_domid] = current[only_domid]
+        else:
+            self.stats_cache_time = current_time
+            self.stats_cache_data = current
         return self.stats_cache_time, self.stats_cache_data
 
 
