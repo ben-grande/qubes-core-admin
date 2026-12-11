@@ -239,15 +239,11 @@ class AdminVM(LocalVM):
             return 4242
         if self.libvirt_domain is None:
             return 0
-        try:
-            if not self.libvirt_domain.isActive():
-                return 0
-            return self.libvirt_domain.memoryStats()["actual"]
-        except libvirt.libvirtError as e:
-            self.log.exception(
-                "libvirt error code: {!r}".format(e.get_error_code())
-            )
-            raise
+        if not self.app.host.is_stats_cache_valid():
+            self.app.host.get_vm_stats()
+        return self.app.host.stats_cache_data[self.xid][
+            "memory_assigned_usable"
+        ]
 
     def get_mem_static_max(self):
         """Get maximum memory available to Dom0.
@@ -263,11 +259,9 @@ class AdminVM(LocalVM):
         .. seealso::
            :py:meth:`qubes.vm.qubesvm.QubesVM.get_cputime`
         """
-        try:
-            return self.libvirt_domain.info()[4]
-        except libvirt.libvirtError as e:
-            self.log.warning("Failed to get CPU time for dom0: %s", e)
-            return 0
+        if not self.app.host.is_stats_cache_valid():
+            self.app.host.get_vm_stats()
+        return self.app.host.stats_cache_data[self.xid]["cpu_time"] / 1000000
 
     def start(self, start_guid=True, notify_function=None, mem_required=None):
         """Always raises an exception.
