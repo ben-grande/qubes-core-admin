@@ -259,6 +259,50 @@ class TC_10_PCI(qubes.tests.QubesTestCase):
         self.assertEqual(devices[0].device_id, "0x8086:0x8cb1::p0c0330")
 
     @mock.patch("builtins.open", new=mock_file_open)
+    def test_004_list_reads_node_xml_once_per_listing(self):
+        """Each listing looks every node device up once."""
+        vm = self.dom0
+        vm.app.vmm = mock.Mock()
+        node = mock.Mock(
+            **{"XMLDesc.return_value": PCI_XML.format(*["0000"] * 3)}
+        )
+        vm.app.vmm.configure_mock(
+            **{
+                "offline_mode": False,
+                "libvirt_conn.nodeDeviceLookupByName.return_value": node,
+                "libvirt_conn.listAllDevices.return_value": [
+                    mock.Mock(
+                        **{
+                            "XMLDesc.return_value": PCI_XML.format(
+                                *["0000"] * 3
+                            ),
+                            "listCaps.return_value": ["pci"],
+                        }
+                    ),
+                ],
+            }
+        )
+        lookup = vm.app.vmm.libvirt_conn.nodeDeviceLookupByName
+
+        devices = list(self.ext.on_device_list_pci(vm, "device-list:pci"))
+        self.assertEqual(len(devices), 1)
+        self.assertIn(
+            b"device_id='0x8086:0x8cb1::p0c0330'", devices[0].serialize()
+        )
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(node.XMLDesc.call_count, 1)
+
+        node.XMLDesc.return_value = PCI_XML.format(*["0000"] * 3).replace(
+            "0x8cb1", "0x8cb2"
+        )
+        devices = list(self.ext.on_device_list_pci(vm, "device-list:pci"))
+        self.assertIn(
+            b"device_id='0x8086:0x8cb2::p0c0330'", devices[0].serialize()
+        )
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(node.XMLDesc.call_count, 2)
+
+    @mock.patch("builtins.open", new=mock_file_open)
     def test_001_unsupported_path(self):
         vm = TestVM()
         vm.app.configure_mock(

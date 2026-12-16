@@ -25,8 +25,7 @@ import asyncio
 import re
 import string
 import sys
-import libvirt
-from typing import Optional, List
+from typing import Dict, Optional, List
 
 import lxml.etree
 
@@ -53,7 +52,18 @@ SYSTEM_DISKS_DOM0_KERNEL = SYSTEM_DISKS + ("xvdd",)
 
 class BlockDevice(qubes.device_protocol.DeviceInfo):
 
-    def __init__(self, port: qubes.device_protocol.Port):
+    def __init__(
+        self,
+        port: qubes.device_protocol.Port,
+        attachments: Optional[Dict[str, QubesVM]] = None,
+    ):
+        """
+        :param port: the port the device is exposed on
+        :param attachments: the attachment map of the listing this device
+            comes from, as returned by
+            :py:meth:`BlockDeviceExtension.get_device_attachments`; without
+            it the frontend is looked up on every read
+        """
         if port.devclass != "block":
             raise qubes.exc.QubesValueError(
                 f"Incompatible device class for input port: {port.devclass}"
@@ -66,6 +76,7 @@ class BlockDevice(qubes.device_protocol.DeviceInfo):
         self._mode: Optional[str] = None
         self._size: Optional[int] = None
         self._interface_num: Optional[str] = None
+        self._attachments = attachments
 
     @property
     def name(self):
@@ -216,31 +227,18 @@ class BlockDevice(qubes.device_protocol.DeviceInfo):
     @property
     def attachment(self) -> Optional[QubesVM]:
         """
-        Warning: this property is time-consuming, do not run in loop!
+        The qube the device is attached to.
+
+        Taken from the listing's attachment map when the device comes from
+        a listing, read from the libvirt XML of every running qube otherwise.
         """
+        if self._attachments is not None:
+            return self._attachments.get(self.port_id)
         if not self.backend_domain or not self.backend_domain.is_running():
             return None
-        for vm in self.backend_domain.app.domains:
-            if not vm.is_running() or not hasattr(vm, "libvirt_domain"):
-                continue
-            if self._is_attached_to(vm):
-                return vm
-
-        return None
-
-    def _is_attached_to(self, vm):
-        xml_desc = lxml.etree.fromstring(vm.libvirt_domain.XMLDesc())
-
-        for disk in xml_desc.findall("devices/disk"):
-            info = _try_get_block_device_info(vm.app, disk)
-            if not info:
-                continue
-            backend_domain, port_id = info
-            if backend_domain.name != self.backend_domain.name:
-                continue
-            if self.port_id == port_id:
-                return True
-        return False
+        return BlockDeviceExtension.get_device_attachments(
+            self.backend_domain
+        ).get(self.port_id)
 
     @property  # type: ignore[misc]
     def device_id(self) -> str:
@@ -313,12 +311,6 @@ def _try_get_block_device_info(app, disk):
 
 class BlockDeviceExtension(qubes.ext.Extension):
 
-    def __init__(self):
-        super().__init__()
-        # TODO: ben: https://github.com/QubesOS/qubes-core-admin/pull/819#discussion_r3537683559
-        self._attachments = {}
-        self._attachments_with_options = {}
-
     @qubes.ext.handler("domain-init", "domain-load")
     def on_domain_init_load(self, vm, event):
         """Initialize watching for changes"""
@@ -330,45 +322,30 @@ class BlockDeviceExtension(qubes.ext.Extension):
         if event == "domain-load":
             # avoid building a cache on domain-init, as it isn't fully set yet,
             # and definitely isn't running yet
-            device_attachments = self.get_device_attachments(vm)
             current_devices = dict(
-                (dev.port_id, device_attachments.get(dev.port_id, None))
+                (dev.port_id, dev.attachment)
                 for dev in self.on_device_list_block(vm, None)
             )
             self.devices_cache[vm.name] = current_devices
         else:
             self.devices_cache[vm.name] = {}
 
-    @qubes.ext.handler("device-attach:block")
-    def on_device_block_attach(self, vm, event, device, options):
-        # pylint: disable=unused-argument
-        self._attachments[device.port_id] = device.backend_domain
-
-    @qubes.ext.handler("device-detach:block")
-    def on_device_block_detach(self, vm, event, port):
-        # pylint: disable=unused-argument
-        if port in self._attachments:
-            self._attachments.pop(port)
-        if vm not in self._attachments_with_options:
-            return
-        if port not in self._attachments_with_options[vm]:
-            return
-        for device, _options in self._attachments_with_options[vm].items():
-            if device.port_id == port:
-                self._attachments_with_options[vm].pop(device)
-
     @qubes.ext.handler("domain-qdb-change:/qubes-block-devices")
     def on_qdb_change(self, vm, event, path):
         """A change in QubesDB means a change in a device list."""
         # pylint: disable=unused-argument
-        device_attachments = self.get_device_attachments(vm)
         current_devices = dict(
-            (dev.port_id, device_attachments.get(dev.port_id, None))
+            (dev.port_id, dev.attachment)
             for dev in self.on_device_list_block(vm, None)
         )
         utils.device_list_change(self, current_devices, vm, path, BlockDevice)
 
-    def get_device_attachments(self, vm_):
+    @staticmethod
+    def get_device_attachments(vm_):
+        """
+        Map the port id of every device of the backend ``vm_`` attached to a
+        running qube to that qube, from the libvirt XML of each running qube.
+        """
         result = {}
         for vm in vm_.app.domains:
             if not vm.is_running() or isinstance(vm, RemoteVM):
@@ -376,10 +353,6 @@ class BlockDeviceExtension(qubes.ext.Extension):
 
             if vm.app.vmm.offline_mode:
                 return result
-
-            if vm in self._attachments:
-                result = self._attachments[vm]
-                continue
 
             xml_desc = lxml.etree.fromstring(vm.libvirt_domain.XMLDesc())
 
@@ -392,16 +365,17 @@ class BlockDeviceExtension(qubes.ext.Extension):
                     continue
 
                 result[port_id] = vm
-            self._attachments[vm] = result
         return result
 
     @staticmethod
-    def device_get(vm, port_id):
+    def device_get(vm, port_id, attachments=None):
         """
         Read information about a device from QubesDB
 
         :param vm: backend VM object
         :param port_id: port identifier
+        :param attachments: the attachment map of the listing, see
+            :py:class:`BlockDevice`
         :returns BlockDevice
         """
 
@@ -411,7 +385,8 @@ class BlockDeviceExtension(qubes.ext.Extension):
         if not untrusted_qubes_device_attrs:
             return None
         return BlockDevice(
-            Port(backend_domain=vm, port_id=port_id, devclass="block")
+            Port(backend_domain=vm, port_id=port_id, devclass="block"),
+            attachments,
         )
 
     @qubes.ext.handler("device-list:block")
@@ -425,6 +400,11 @@ class BlockDeviceExtension(qubes.ext.Extension):
             untrusted_path.split("/", 3)[2]
             for untrusted_path in untrusted_qubes_devices
         )
+        if not untrusted_idents:
+            return
+        # one pass over the running qubes for the whole listing, instead of
+        # one per listed device
+        attachments = self.get_device_attachments(vm)
         for untrusted_ident in untrusted_idents:
             if not name_re.match(untrusted_ident):
                 msg = (
@@ -436,7 +416,7 @@ class BlockDeviceExtension(qubes.ext.Extension):
 
             port_id = untrusted_ident
 
-            device_info = self.device_get(vm, port_id)
+            device_info = self.device_get(vm, port_id, attachments)
             if device_info:
                 yield device_info
 
@@ -455,11 +435,6 @@ class BlockDeviceExtension(qubes.ext.Extension):
         # pylint: disable=unused-argument
         if not vm.is_running():
             return
-
-        if vm in self._attachments_with_options:
-            yield from self._attachments_with_options[vm]
-            return
-        self._attachments_with_options[vm] = []
 
         system_disks = SYSTEM_DISKS
         if getattr(vm, "kernel", None):
@@ -507,36 +482,27 @@ class BlockDeviceExtension(qubes.ext.Extension):
 
             port_id = port_id.replace("/", "_")
 
-            dev = BlockDevice(Port(backend_domain, port_id, "block")), options
-            yield dev
-            self._attachments_with_options[vm].append(dev)
+            yield BlockDevice(Port(backend_domain, port_id, "block")), options
 
     @staticmethod
-    def _is_block(vm, block: str) -> bool:
-        try:
-            # TODO: ben: Marek mention that when backend is not dom0, this
-            # won't work.
-            # blockInfo() is not supported by libxl.
-            value = bool(vm.libvirt_domain.blockStats(block))
-        except libvirt.libvirtError as e:
-            if e.get_error_code() == libvirt.VIR_ERR_OPERATION_INVALID:
-                value = False
-            else:
-                raise
-        return value
-
-    def find_unused_frontend(self, vm, devtype="disk"):
+    def find_unused_frontend(vm, devtype="disk"):
         """
         Find unused block frontend device node for <target dev=.../> parameter
         """
         assert vm.is_running()
 
-        if devtype == "cdrom" and self._is_block(vm, "xvdd"):
+        xml = vm.libvirt_domain.XMLDesc()
+        parsed_xml = lxml.etree.fromstring(xml)
+        used = [
+            target.get("dev", None)
+            for target in parsed_xml.xpath("//domain/devices/disk/target")
+        ]
+        if devtype == "cdrom" and "xvdd" not in used:
             # prefer 'xvdd' for CDROM if available; only first 4 disks are
             # emulated in HVM, which means only those are bootable
             return "xvdd"
         for dev in Storage.AVAILABLE_FRONTENDS:
-            if not self._is_block(vm, dev):
+            if dev not in used:
                 return dev
         return None
 

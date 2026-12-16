@@ -166,9 +166,7 @@ class PCIDevice(qubes.device_protocol.DeviceInfo):
                 port_id=port_id,
                 devclass="pci",
             )
-        self._hostdev_details = None
-        self._hostdev_details_xmldesc = None
-        self._all_attached = None
+        self._hostdev_details_xmldesc: Optional[str] = None
 
         super().__init__(port)
 
@@ -229,18 +227,13 @@ class PCIDevice(qubes.device_protocol.DeviceInfo):
         return result
 
     def hostdev_details_xmldesc(self) -> str:
-        if self._hostdev_details is None:
+        if self._hostdev_details_xmldesc is None:
             assert self.backend_domain
-            assert self.libvirt_name
-            self._hostdev_details = (
+            self._hostdev_details_xmldesc = (
                 self.backend_domain.app.vmm.libvirt_conn.nodeDeviceLookupByName(
                     self.libvirt_name
-                )
+                ).XMLDesc()
             )
-        assert self._hostdev_details
-        if self._hostdev_details_xmldesc is None:
-            self._hostdev_details_xmldesc = self._hostdev_details.XMLDesc()
-        assert self._hostdev_details_xmldesc
         return self._hostdev_details_xmldesc
 
     @property
@@ -352,11 +345,9 @@ class PCIDevice(qubes.device_protocol.DeviceInfo):
 
     @property
     def frontend_domain(self):
-        if self._all_attached is None:
-            # TODO: reload cache on hotplug with
-            # VIR_DOMAIN_EVENT_ID_DEVICE_(ADDED|REMOVED)?
-            self._all_attached = attached_devices(self.backend_domain.app)
-        return self._all_attached.get(self.port_id, None)
+        # TODO: cache this
+        all_attached = attached_devices(self.backend_domain.app)
+        return all_attached.get(self.port_id, None)
 
 
 class PCIDeviceExtension(qubes.ext.Extension):
@@ -364,19 +355,12 @@ class PCIDeviceExtension(qubes.ext.Extension):
         super().__init__()
         # lazy load this
         self.pci_classes = {}
-        # TODO: ben: https://github.com/QubesOS/qubes-core-admin/pull/819#discussion_r3537672500
-        self._all_devices = []
-        self._attached = {}
 
     @qubes.ext.handler("device-list:pci")
     def on_device_list_pci(self, vm, event):
         # pylint: disable=unused-argument
         # only dom0 expose PCI devices
         if vm.qid != 0:
-            return
-
-        if self._all_devices:
-            yield from self._all_devices
             return
 
         for dev in vm.app.vmm.libvirt_conn.listAllDevices():
@@ -386,12 +370,10 @@ class PCIDeviceExtension(qubes.ext.Extension):
             xml_desc = lxml.etree.fromstring(dev.XMLDesc())
             libvirt_name = xml_desc.findtext("name")
             try:
-                dev = PCIDevice(
+                yield PCIDevice(
                     Port(backend_domain=vm, port_id=None, devclass="pci"),
                     libvirt_name=libvirt_name,
                 )
-                yield dev
-                self._all_devices.append(dev)
             except UnsupportedDevice as e:
                 if libvirt_name not in unsupported_devices_warned:
                     vm.log.warning(
@@ -405,33 +387,11 @@ class PCIDeviceExtension(qubes.ext.Extension):
         if not vm.app.vmm.offline_mode:
             yield _cache_get(vm, port_id)
 
-    @qubes.ext.handler("device-attach:pci")
-    def on_device_attach(self, vm, event, device, options):
-        # pylint: disable=unused-argument
-        self._attached.setdefault(vm, {}).append(device)
-
-    @qubes.ext.handler("device-detach:pci")
-    def on_device_detach(self, vm, event, port):
-        # pylint: disable=unused-argument
-        for dev in self._attached[vm]:
-            if dev.port_id == port:
-                self._attached[vm].remove(dev)
-
     @qubes.ext.handler("device-list-attached:pci")
     def on_device_list_attached(self, vm, event, **kwargs):
         # pylint: disable=unused-argument
-        if (
-            vm.virt_mode == "pvh"
-            or not vm.is_running()
-            or isinstance(vm, qubes.vm.adminvm.AdminVM)
-        ):
+        if not vm.is_running() or isinstance(vm, qubes.vm.adminvm.AdminVM):
             return
-
-        if vm in self._attached:
-            yield from self._attached[vm]
-            return
-
-        self._attached[vm] = []
         xml_desc = lxml.etree.fromstring(vm.libvirt_domain.XMLDesc())
 
         for hostdev in xml_desc.findall("devices/hostdev"):
@@ -449,19 +409,14 @@ class PCIDeviceExtension(qubes.ext.Extension):
                 device=device,
                 function=function,
             )
-            dev = (
-                PCIDevice(
-                    Port(
-                        backend_domain=vm.app.domains[0],
-                        port_id=None,
-                        devclass="pci",
-                    ),
-                    libvirt_name=libvirt_name,
+            yield PCIDevice(
+                Port(
+                    backend_domain=vm.app.domains[0],
+                    port_id=None,
+                    devclass="pci",
                 ),
-                {},
-            )
-            yield dev
-            self._attached[vm].append(dev)
+                libvirt_name=libvirt_name,
+            ), {}
 
     @qubes.ext.handler("device-pre-attach:pci")
     def on_device_pre_attached_pci(self, vm, event, device, options):
